@@ -1,0 +1,308 @@
+version: "3.9"
+name: emby-media-stack
+
+services:
+
+  # Traefik reverse proxy (HTTP only, no SSL)
+  traefik:
+    image: traefik:v3.2
+    container_name: traefik
+    command:
+      # API and dashboard
+      - "--api.dashboard=true"
+      - "--api.insecure=true"
+
+      # Docker provider
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=media-network"
+
+      # Entrypoints (HTTP only)
+      - "--entrypoints.web.address=:80"
+
+      # Logging
+      - "--log.level=${TRAEFIK_LOG_LEVEL:-INFO}"
+      - "--accesslog=true"
+
+    ports:
+      - "80:80"
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+    networks:
+      - media-network
+
+    labels:
+      - "traefik.enable=true"
+      # Traefik Dashboard (no auth for now, add later if needed)
+      - "traefik.http.routers.traefik.rule=Host(`traefik.${DOMAIN}`)"
+      - "traefik.http.routers.traefik.entrypoints=web"
+      - "traefik.http.routers.traefik.service=api@internal"
+
+    restart: unless-stopped
+
+  # Heimdall - Application dashboard
+  heimdall:
+    container_name: heimdall
+    image: lscr.io/linuxserver/heimdall:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      - ADDITIONAL_TILES={"tiles":[{"title":"Emby","url":"http://emby.${DOMAIN}","icon":"emby","colour":"#52b54b"},{"title":"Radarr","url":"http://radarr.${DOMAIN}","icon":"radarr","colour":"#ffc230"},{"title":"Sonarr","url":"http://sonarr.${DOMAIN}","icon":"sonarr","colour":"#35c5f4"},{"title":"Ombi","url":"http://ombi.${DOMAIN}","icon":"ombi","colour":"#df691a"},{"title":"qBittorrent","url":"http://media-stack.${DOMAIN}:8080","icon":"qbittorrent","colour":"#3a79c3"},{"title":"SABnzbd","url":"http://media-stack.${DOMAIN}:8081","icon":"sabnzbd","colour":"#ffc72c"},{"title":"Prowlarr","url":"http://media-stack.${DOMAIN}:9696","icon":"prowlarr","colour":"#ff6f00"},{"title":"Traefik","url":"http://traefik.${DOMAIN}","icon":"traefik","colour":"#24a1c1"}]}
+
+    volumes:
+      - heimdall-config:/config
+
+    labels:
+      - "traefik.enable=true"
+      # Root domain access
+      - "traefik.http.routers.heimdall.rule=Host(`media-stack.${DOMAIN}`)"
+      - "traefik.http.routers.heimdall.entrypoints=web"
+      - "traefik.http.routers.heimdall.priority=100"
+      - "traefik.http.services.heimdall.loadbalancer.server.port=80"
+
+    restart: unless-stopped
+
+  # VPN container using Gluetun
+  vpn:
+    container_name: vpn
+    image: qmcgaw/gluetun:v3.40.0
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+
+    environment:
+      # VPN Provider Configuration - Custom WireGuard (US-FREE#85) with NAT-PMP enabled
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
+      - WIREGUARD_PUBLIC_KEY=${WIREGUARD_PUBLIC_KEY}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
+      - WIREGUARD_ENDPOINT_IP=${WIREGUARD_ENDPOINT_IP}
+      - WIREGUARD_ENDPOINT_PORT=${WIREGUARD_ENDPOINT_PORT:-51820}
+      - VPN_DNS_ADDRESS=${VPN_DNS_ADDRESS:-10.2.0.1}
+
+      # Network settings
+      - FIREWALL_OUTBOUND_SUBNETS=${DOCKER_SUBNET:-172.20.0.0/16}
+      - TZ=${TZ:-UTC}
+
+    networks:
+      - media-network
+
+    ports:
+      # qBittorrent WebUI
+      - "8080:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+
+      # SABnzbd WebUI
+      - "8081:8081"
+
+      # Prowlarr WebUI
+      - "9696:9696"
+
+    restart: unless-stopped
+
+  # qBittorrent - Torrent client (behind VPN)
+  qbittorrent:
+    container_name: qbittorrent
+    image: lscr.io/linuxserver/qbittorrent:latest
+    network_mode: "host"
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      - WEBUI_PORT=8080
+
+    volumes:
+      - qbittorrent-config:/config
+      - ${MEDIA_PATH}/downloads:/downloads
+
+    restart: unless-stopped
+
+  # SABnzbd - Usenet client (behind VPN)
+  sabnzbd:
+    container_name: sabnzbd
+    image: lscr.io/linuxserver/sabnzbd:latest
+    network_mode: "host"
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - sabnzbd-config:/config
+      - ${MEDIA_PATH}/downloads:/downloads
+      - ${MEDIA_PATH}/incomplete:/incomplete-downloads
+
+    restart: unless-stopped
+
+  # Prowlarr - Indexer manager (behind VPN)
+  prowlarr:
+    container_name: prowlarr
+    image: lscr.io/linuxserver/prowlarr:latest
+    network_mode: "host"
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - prowlarr-config:/config
+
+    restart: unless-stopped
+
+  # Radarr - Movie management
+  radarr:
+    container_name: radarr
+    image: lscr.io/linuxserver/radarr:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - radarr-config:/config
+      - ${MEDIA_PATH}:/media
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.radarr.rule=Host(`radarr.${DOMAIN}`)"
+      - "traefik.http.routers.radarr.entrypoints=web"
+      - "traefik.http.services.radarr.loadbalancer.server.port=7878"
+
+    restart: unless-stopped
+
+  # Sonarr - TV show management
+  sonarr:
+    container_name: sonarr
+    image: lscr.io/linuxserver/sonarr:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - sonarr-config:/config
+      - ${MEDIA_PATH}:/media
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.sonarr.rule=Host(`sonarr.${DOMAIN}`)"
+      - "traefik.http.routers.sonarr.entrypoints=web"
+      - "traefik.http.services.sonarr.loadbalancer.server.port=8989"
+
+    restart: unless-stopped
+
+  # Ombi - Media request management for Emby
+  ombi:
+    container_name: ombi
+    image: lscr.io/linuxserver/ombi:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - ombi-config:/config
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ombi.rule=Host(`ombi.${DOMAIN}`)"
+      - "traefik.http.routers.ombi.entrypoints=web"
+      - "traefik.http.services.ombi.loadbalancer.server.port=3579"
+
+    restart: unless-stopped
+
+  # Overseerr - Media request management (Plex/Jellyfin only, keeping for reference)
+  overseerr:
+    container_name: overseerr
+    image: lscr.io/linuxserver/overseerr:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - overseerr-config:/config
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.overseerr.rule=Host(`overseerr.${DOMAIN}`)"
+      - "traefik.http.routers.overseerr.entrypoints=web"
+      - "traefik.http.services.overseerr.loadbalancer.server.port=5055"
+
+    restart: unless-stopped
+
+  # Emby - Media server
+  emby:
+    container_name: emby
+    image: lscr.io/linuxserver/emby:latest
+
+    networks:
+      - media-network
+
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+
+    volumes:
+      - emby-config:/config
+      - ${MEDIA_PATH}:/media
+
+    # Uncomment for hardware transcoding
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.emby.rule=Host(`emby.${DOMAIN}`)"
+      - "traefik.http.routers.emby.entrypoints=web"
+      - "traefik.http.services.emby.loadbalancer.server.port=8096"
+
+    restart: unless-stopped
+
+volumes:
+  heimdall-config:
+  qbittorrent-config:
+  sabnzbd-config:
+  prowlarr-config:
+  radarr-config:
+  sonarr-config:
+  ombi-config:
+  overseerr-config:
+  emby-config:
+
+networks:
+  media-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.20.0.0/16}

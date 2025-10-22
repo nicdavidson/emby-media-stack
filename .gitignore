@@ -1,0 +1,44 @@
+# Environment variables with secrets
+.env
+
+# Docker volumes (these should be managed by Docker)
+volumes/
+
+# Backup files
+*.tar.gz
+*.zip
+backups/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# SSL certificates (if storing locally)
+*.pem
+*.crt
+*.key
+certs/
+
+# VPN config files with credentials
+*.ovpn
+*.conf
+
+# Personal notes
+notes.txt
+TODO.md
